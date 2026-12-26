@@ -95,9 +95,8 @@ class CitationMetric(AugmentedGenerationMetric):
         part_to_scores = defaultdict(list)
         for part_idx, generated_answer_part in enumerate(
                 generation_result.generated_answer, start=1):
-            if len(generated_answer_part.citations) == 0:
-                part_to_scores[f"part_score_{part_idx}"] = []
-                continue
+            # Recall includes every part, even if none of its citations resolve.
+            part_to_scores[f"part_score_{part_idx}"] = []
             for citation_key in generated_answer_part.citations:
                 try:
                     passage = retrieval_result.retrieved_passages.get(
