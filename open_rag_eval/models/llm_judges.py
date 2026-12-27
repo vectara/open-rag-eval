@@ -4,18 +4,91 @@ import logging
 import re
 
 import openai
-from google import genai
-from google.genai.errors import APIError
-import anthropic
-import together
 from pydantic import BaseModel, TypeAdapter
 
 from tenacity import (
     retry,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
     retry_if_exception_type,
 )
+
+try:
+    from google import genai
+    from google.genai.errors import APIError
+except ImportError:  # pragma: no cover - optional provider
+    genai = None
+    APIError = None
+
+try:
+    import anthropic
+except ImportError:  # pragma: no cover - optional provider
+    anthropic = None
+
+try:
+    import together
+except ImportError:  # pragma: no cover - optional provider
+    together = None
+
+_OPENAI_NON_RETRYABLE_ERRORS = (
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.BadRequestError,
+    openai.NotFoundError,
+    openai.UnprocessableEntityError,
+)
+
+_OPENAI_RETRYABLE_ERRORS = (
+    openai.RateLimitError,
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+    openai.InternalServerError,
+)
+
+
+def _should_retry_openai_call(exc: BaseException) -> bool:
+    """Retry only transient OpenAI failures and non-empty ValueError responses."""
+    if isinstance(exc, _OPENAI_NON_RETRYABLE_ERRORS):
+        return False
+    if isinstance(exc, ValueError):
+        return "cannot be empty" not in str(exc)
+    if isinstance(exc, _OPENAI_RETRYABLE_ERRORS):
+        return True
+    if isinstance(exc, openai.APIError):
+        status_code = getattr(exc, "status_code", None)
+        if status_code is not None and status_code < 500 and status_code != 429:
+            return False
+        return True
+    return False
+
+
+def _gemini_retry_predicate(exc: BaseException) -> bool:
+    if isinstance(exc, ValueError):
+        return True
+    return APIError is not None and isinstance(exc, APIError)
+
+
+def _anthropic_retry_types():
+    if anthropic is None:
+        return (ValueError,)
+    return (
+        anthropic.InternalServerError,
+        anthropic.APITimeoutError,
+        anthropic.APIConnectionError,
+        ValueError,
+    )
+
+
+def _together_retry_types():
+    if together is None:
+        return (ValueError,)
+    return (
+        together.error.Timeout,
+        together.error.APIConnectionError,
+        together.error.RateLimitError,
+        ValueError,
+    )
 
 
 class LLMJudgeModel(ABC):
@@ -29,21 +102,19 @@ class OpenAIModel(LLMJudgeModel):
 
     def __init__(self, model_options: dict):
         self.model_name = model_options["name"]
-        openai.api_key = model_options["api_key"]
         self.base_url = model_options.get("base_url", None)
-        self.client = openai.OpenAI(base_url=self.base_url)
+        max_retries = model_options.get("max_retries", 0)
+        self.client = openai.OpenAI(
+            api_key=model_options["api_key"],
+            base_url=self.base_url,
+            max_retries=max_retries,
+        )
 
     @retry(
-        retry=retry_if_exception_type(
-            (
-                openai.RateLimitError,
-                openai.APIConnectionError,
-                openai.APIError,
-                ValueError,  # catch our "none‐response" too
-            )
-        ),
+        retry=retry_if_exception(_should_retry_openai_call),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
+        reraise=True,
     )
     def call(self, prompt: str, model_kwargs=None) -> dict:
         """
@@ -60,6 +131,7 @@ class OpenAIModel(LLMJudgeModel):
 
         Raises:
             ValueError: If the prompt is empty or model_kwargs is invalid
+            openai.AuthenticationError: If authentication fails
             openai.APIError: If there's an API-related error
             openai.RateLimitError: If rate limit is exceeded
             openai.APIConnectionError: If there's a network error
@@ -96,6 +168,8 @@ class OpenAIModel(LLMJudgeModel):
                 f"Invalid OpenAI model name: '{self.model_name}'. "
                 f"Please check the OpenAI documentation for valid model names."
             ) from e
+        except openai.AuthenticationError:
+            raise
         except openai.RateLimitError:
             raise
         except openai.APIConnectionError:
@@ -165,6 +239,11 @@ class GeminiModel(LLMJudgeModel):
     """LLMJudge that supports Google Gemini models."""
 
     def __init__(self, model_options: dict):
+        if genai is None or APIError is None:
+            raise ImportError(
+                "google-genai is required to use GeminiModel. "
+                "Install it with `pip install google-genai`."
+            )
         self.model_name = model_options["name"]
         self.client = genai.Client(api_key=model_options["api_key"])
 
@@ -180,7 +259,7 @@ class GeminiModel(LLMJudgeModel):
         return model_kwargs
 
     @retry(
-        retry=retry_if_exception_type((APIError, ValueError)),
+        retry=retry_if_exception(_gemini_retry_predicate),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
     )
@@ -226,15 +305,15 @@ class GeminiModel(LLMJudgeModel):
                 "response": response.text,
                 "metadata": metadata
             }
-        except APIError as e:
-            error_msg = str(e).lower()
-            if "not found" in error_msg or "model" in error_msg:
-                raise ValueError(
-                    f"Invalid Gemini model name: '{self.model_name}'. "
-                    f"Please check the Google AI documentation for valid model names."
-                ) from e
-            raise
         except Exception as e:
+            if APIError is not None and isinstance(e, APIError):
+                error_msg = str(e).lower()
+                if "not found" in error_msg or "model" in error_msg:
+                    raise ValueError(
+                        f"Invalid Gemini model name: '{self.model_name}'. "
+                        f"Please check the Google AI documentation for valid model names."
+                    ) from e
+                raise
             raise Exception(f"Unexpected error: {str(e)}") from e
 
     def parse(self, prompt: str, response_format: BaseModel, model_kwargs=None):
@@ -267,14 +346,16 @@ class GeminiModel(LLMJudgeModel):
                 contents=prompt,
                 config=config,
             )
-        except APIError as e:
-            error_msg = str(e).lower()
-            if "not found" in error_msg or "model" in error_msg:
-                raise ValueError(
-                    f"Invalid Gemini model name: '{self.model_name}'. "
-                    f"Please check the Google AI documentation for valid model names."
-                ) from e
-            raise
+        except Exception as e:
+            if APIError is not None and isinstance(e, APIError):
+                error_msg = str(e).lower()
+                if "not found" in error_msg or "model" in error_msg:
+                    raise ValueError(
+                        f"Invalid Gemini model name: '{self.model_name}'. "
+                        f"Please check the Google AI documentation for valid model names."
+                    ) from e
+                raise
+            raise Exception(f"Unexpected error: {str(e)}") from e
 
         # Extract token usage
         metadata = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -297,6 +378,11 @@ class AnthropicModel(LLMJudgeModel):
     """LLMJudge that supports Anthropic models."""
 
     def __init__(self, model_options: dict):
+        if anthropic is None:
+            raise ImportError(
+                "anthropic is required to use AnthropicModel. "
+                "Install it with `pip install anthropic`."
+            )
         self.model_name = model_options["name"]
         self.client = anthropic.Anthropic(api_key=model_options["api_key"])
 
@@ -334,14 +420,7 @@ class AnthropicModel(LLMJudgeModel):
         return model_kwargs
 
     @retry(
-        retry=retry_if_exception_type(
-            (
-                anthropic.InternalServerError,
-                anthropic.APITimeoutError,
-                anthropic.APIConnectionError,
-                ValueError,
-            )
-        ),
+        retry=retry_if_exception_type(_anthropic_retry_types()),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
     )
@@ -399,18 +478,22 @@ class AnthropicModel(LLMJudgeModel):
                 "response": response.content[0].text,
                 "metadata": metadata
             }
-        except anthropic.NotFoundError as e:
-            raise ValueError(
-                f"Invalid Anthropic model name: '{self.model_name}'. "
-                f"Please check the Anthropic documentation for valid model names."
-            ) from e
-        except anthropic.InternalServerError:
-            raise
-        except anthropic.APITimeoutError:
-            raise
-        except anthropic.APIConnectionError:
-            raise
         except Exception as e:
+            if anthropic is not None:
+                if isinstance(e, anthropic.NotFoundError):
+                    raise ValueError(
+                        f"Invalid Anthropic model name: '{self.model_name}'. "
+                        f"Please check the Anthropic documentation for valid model names."
+                    ) from e
+                if isinstance(
+                    e,
+                    (
+                        anthropic.InternalServerError,
+                        anthropic.APITimeoutError,
+                        anthropic.APIConnectionError,
+                    ),
+                ):
+                    raise
             raise Exception(f"Unexpected error: {str(e)}") from e
 
     def parse(self, prompt: str, response_format: BaseModel, model_kwargs=None):
@@ -451,11 +534,13 @@ Return only the JSON object, no other text."""
                 max_tokens=max_tokens,
                 **model_kwargs,
             )
-        except anthropic.NotFoundError as e:
-            raise ValueError(
-                f"Invalid Anthropic model name: '{self.model_name}'. "
-                f"Please check the Anthropic documentation for valid model names."
-            ) from e
+        except Exception as e:
+            if anthropic is not None and isinstance(e, anthropic.NotFoundError):
+                raise ValueError(
+                    f"Invalid Anthropic model name: '{self.model_name}'. "
+                    f"Please check the Anthropic documentation for valid model names."
+                ) from e
+            raise
 
         # Extract token usage
         logger = logging.getLogger(__name__)
@@ -524,18 +609,16 @@ class TogetherModel(LLMJudgeModel):
     """LLMJudge that supports Together models."""
 
     def __init__(self, model_options: dict):
+        if together is None:
+            raise ImportError(
+                "together is required to use TogetherModel. "
+                "Install it with `pip install together`."
+            )
         self.model_name = model_options["name"]
         self.client = together.Together(api_key=model_options["api_key"])
 
     @retry(
-        retry=retry_if_exception_type(
-            (
-                together.error.Timeout,
-                together.error.APIConnectionError,
-                together.error.RateLimitError,
-                ValueError,
-            )
-        ),
+        retry=retry_if_exception_type(_together_retry_types()),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
     )
@@ -585,13 +668,16 @@ class TogetherModel(LLMJudgeModel):
                 "response": response.choices[0].message.content,
                 "metadata": metadata
             }
-        except together.error.Timeout:
-            raise
-        except together.error.APIConnectionError:
-            raise
-        except together.error.RateLimitError:
-            raise
         except Exception as e:
+            if together is not None and isinstance(
+                e,
+                (
+                    together.error.Timeout,
+                    together.error.APIConnectionError,
+                    together.error.RateLimitError,
+                ),
+            ):
+                raise
             error_msg = str(e).lower()
             if "not found" in error_msg or "invalid model" in error_msg:
                 raise ValueError(
