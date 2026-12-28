@@ -94,6 +94,79 @@ class TestAutoNuggetMetric(unittest.TestCase):
                 msg=f"Mismatch for {key}"
             )
 
+    def test_evaluate_answer_only_vital_nuggets(self):
+        nuggets = ["nugget1", "nugget2"]
+        labels = ["vital", "vital"]
+        nugget_assignments = ["support", "support"]
+
+        scores = self.metric._evaluate_answer(nuggets, labels, nugget_assignments)
+        expected_scores = {
+            "All": 1.0,
+            "All Strict": 1.0,
+            "Vital": 1.0,
+            "Vital Strict": 1.0,
+            "Weighted": 1.0,
+            "Weighted Strict": 1.0,
+        }
+
+        for key in expected_scores:
+            self.assertAlmostEqual(
+                scores[key], expected_scores[key], places=3, msg=f"Mismatch for {key}"
+            )
+
+    def test_evaluate_answer_only_okay_nuggets(self):
+        nuggets = ["nugget1", "nugget2"]
+        labels = ["okay", "okay"]
+        nugget_assignments = ["support", "support"]
+
+        scores = self.metric._evaluate_answer(nuggets, labels, nugget_assignments)
+        expected_scores = {
+            "All": 1.0,
+            "All Strict": 1.0,
+            "Vital": 0.0,
+            "Vital Strict": 0.0,
+            "Weighted": 1.0,
+            "Weighted Strict": 1.0,
+        }
+
+        for key in expected_scores:
+            self.assertAlmostEqual(
+                scores[key], expected_scores[key], places=3, msg=f"Mismatch for {key}"
+            )
+
+    def test_evaluate_answer_only_okay_nuggets_partial_support(self):
+        nuggets = ["nugget1", "nugget2"]
+        labels = ["okay", "okay"]
+        nugget_assignments = ["support", "partial_support"]
+
+        scores = self.metric._evaluate_answer(nuggets, labels, nugget_assignments)
+        expected_scores = {
+            "All": 0.75,
+            "All Strict": 0.5,
+            "Vital": 0.0,
+            "Vital Strict": 0.0,
+            "Weighted": 0.75,
+            "Weighted Strict": 0.5,
+        }
+
+        for key in expected_scores:
+            self.assertAlmostEqual(
+                scores[key], expected_scores[key], places=3, msg=f"Mismatch for {key}"
+            )
+
+    def test_evaluate_answer_no_nuggets(self):
+        scores = self.metric._evaluate_answer([], [], [])
+
+        for key in [
+            "All",
+            "All Strict",
+            "Vital",
+            "Vital Strict",
+            "Weighted",
+            "Weighted Strict",
+        ]:
+            self.assertEqual(scores[key], 0.0, msg=f"Mismatch for {key}")
+
 
 if __name__ == "__main__":
     unittest.main()

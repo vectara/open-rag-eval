@@ -420,18 +420,24 @@ class AutoNuggetMetric(AugmentedGenerationMetric):
 
         num_nuggets = max(len(nuggets), 1)
         num_vital = max(len(vital_scores), 1)
-        num_okay = max(len(okay_scores), 1)
 
         all_score = sum(all_scores) / num_nuggets
         all_strict_score = sum(all_strict_scores) / num_nuggets
         vital_score = sum(vital_scores) / num_vital
         vital_strict_score = sum(strict_vital_scores) / num_vital
-        weighted_score = (sum(vital_scores) + 0.5 * sum(okay_scores)) / (
-            num_vital + 0.5 * num_okay
-        )
-        weighted_strict_score = (
-            sum(strict_vital_scores) + 0.5 * sum(strict_okay_scores)
-        ) / (num_vital + 0.5 * num_okay)
+        # Use the actual group sizes here: clamping an empty group to 1 would
+        # inflate the denominator when only vital or only okay nuggets exist.
+        weighted_denominator = len(vital_scores) + 0.5 * len(okay_scores)
+        if weighted_denominator > 0:
+            weighted_score = (
+                sum(vital_scores) + 0.5 * sum(okay_scores)
+            ) / weighted_denominator
+            weighted_strict_score = (
+                sum(strict_vital_scores) + 0.5 * sum(strict_okay_scores)
+            ) / weighted_denominator
+        else:
+            weighted_score = 0.0
+            weighted_strict_score = 0.0
 
         return {
             "All": all_score,
